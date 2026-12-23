@@ -1,0 +1,50 @@
+    # 1. 发现盘上所有新旧 XFS v5 UUID
+    ./xfsv5_undelete uuids /dev/sdb1
+
+    # 2. 并行扫描（或用 -range 0:100T 分段扫描后用 merge 合并）
+    ./xfsv5_undelete scan -uuid <old-uuid> -workers 8 -out ./pack1 /dev/sdb1
+
+    # 3. 建全局目录骨架并导出目录清单
+    ./xfsv5_undelete build -tsv dirs.tsv ./pack1
+
+    # 4. 仅导出文件清单预演，或按目录子树定点恢复数据
+    ./xfsv5_undelete restore -dry-run -tsv files.tsv ./pack1
+    ./xfsv5_undelete restore -filter "/src/core" -out ./recovered ./pack1
+
+    # 500TB 大盘并行扫描 + 256MB Checkpoint + 启用日志与 Tier 2
+    ./xfsv5_undelete scan -workers 8 -checkpoint 256M -journal=true -tier2 -out ./pack1 /dev/sdb1
+
+    # 中断后无缝断点续扫
+    ./xfsv5_undelete scan -resume -workers 8 -out ./pack1 /dev/sdb1
+
+    # 启用 Tier 2 反推进行按子树定点恢复
+    ./xfsv5_undelete restore -tier 2 -filter "/project" -out ./recovered ./pack1
+
+    # rm -rf 定向极速扫描（毫秒~分钟级，跳过数据区）
+    ./xfsv5_undelete scan -fast -journal=true -out ./pack1 /dev/sdb1
+
+    # 导出完整清单（含 Tier 3 孤儿聚类）
+    ./xfsv5_undelete restore -dry-run -tier 3 -orphans -tsv all.tsv ./pack1
+
+    # 筛选 all.tsv 保存为 selected.tsv 后精准定点恢复
+    ./xfsv5_undelete restore -import-tsv selected.tsv -tier 3 -orphans -out ./recovered ./pack1
+
+    # 导出全局可读分析清单（含 AG 组号、mtime、status、AG 分布汇总；不传 -out 默认输出到 stdout）
+    ./xfsv5_undelete dump -out dump.tsv ./pack1
+    ./xfsv5_undelete dump -tier 3 -orphans -out dump_all.tsv ./pack1
+
+    # 从 dump.tsv 任意 grep / head / 截断挑选局部数据（支持删除表头或末尾截断）
+    grep -E 'journal_salvaged|main\.go' dump.tsv > pick.tsv
+
+    # 读取截断的 dump 文本精准恢复局部数据；加 -by-ag 按 ag_000/ ag_001/ 隔离不同 XFS Group 下的同名相对路径
+    ./xfsv5_undelete restore -import-tsv pick.tsv -by-ag -out ./recovered ./pack1
+
+    # 700TB 超大 LVM 内存防 OOM（默认 -mem-limit 2G，超限单桶自动二次分片落盘至 -spill-dir 并即时释放）
+    ./xfsv5_undelete dump -mem-limit 2G -spill-dir . -out dump.tsv ./pack1
+    ./xfsv5_undelete restore -mem-limit 2G -spill-dir . -import-tsv pick.tsv -out ./recovered ./pack1
+
+    # 在线不 umount 秒级抢救刚删的几个文件（先 sync -f 或短暂停写 fsfreeze -f 将内核 CIL 刷入 Journal）
+    sync -f /mnt/data
+    ./xfsv5_undelete scan -journal-only -dir /mnt/data/project/src -out ./quick_pack /mnt/data
+    ./xfsv5_undelete dump -out quick.tsv ./quick_pack
+    ./xfsv5_undelete restore -import-tsv quick.tsv -out /backup/recovered ./quick_pack

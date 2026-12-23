@@ -1,0 +1,13 @@
+# Compiled binaries
+/xfsv5_undelete
+*.test
+*.out
+
+# Large test disk images & scratch packs
+xfs_test_block
+*.img
+*.raw
+scan_pack*/
+pack_*/
+recovered*/
+*.tsv
