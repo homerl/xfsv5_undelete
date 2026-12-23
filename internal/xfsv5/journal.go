@@ -590,7 +590,8 @@ func parseLogRecordOps(
 	return nil
 }
 
-// BuildTestJournalRecord builds a synthetic v2 XFS log record using real kernel offsets.
+// BuildTestJournalRecord builds a synthetic v2 XFS log record using real kernel offsets,
+// supporting both <= 32 KiB single-header and > 32 KiB multi-ext-header records.
 func BuildTestJournalRecord(sbUUID UUID, lsn uint64, payload []byte) []byte {
 	paddedLen := ((len(payload) + XLogSectorSize - 1) / XLogSectorSize) * XLogSectorSize
 	if paddedLen == 0 {
@@ -600,6 +601,11 @@ func BuildTestJournalRecord(sbUUID UUID, lsn uint64, payload []byte) []byte {
 	copy(data, payload)
 
 	numSectors := paddedLen / XLogSectorSize
+	hdrSectors := 1
+	if numSectors > xlogCycleDataPerHdr {
+		hdrSectors += (numSectors - xlogCycleDataPerHdr + xlogExtCycleDataPerHdr - 1) / xlogExtCycleDataPerHdr
+	}
+
 	hdr := make([]byte, XLogSectorSize)
 	binary.BigEndian.PutUint32(hdr[0:4], XLogHeaderMagic)
 	binary.BigEndian.PutUint32(hdr[4:8], 1)  // h_cycle = 1
@@ -609,19 +615,44 @@ func BuildTestJournalRecord(sbUUID UUID, lsn uint64, payload []byte) []byte {
 	binary.BigEndian.PutUint32(hdr[xlogFmtOffset:xlogFmtOffset+4], XLogFmtLinuxLE)
 	copy(hdr[xlogUUIDOffset:xlogUUIDOffset+16], sbUUID[:])
 
-	for i := 0; i < numSectors && i < xlogCycleDataPerHdr; i++ {
-		copy(hdr[xlogCycleDataOffset+i*4:xlogCycleDataOffset+i*4+4], data[i*XLogSectorSize:i*XLogSectorSize+4])
+	var extHdr []byte
+	if hdrSectors > 1 {
+		extHdr = make([]byte, (hdrSectors-1)*XLogSectorSize)
+		for s := 0; s < hdrSectors-1; s++ {
+			binary.BigEndian.PutUint32(extHdr[s*XLogSectorSize:s*XLogSectorSize+4], 1) // xh_cycle = 1
+		}
+	}
+
+	for i := 0; i < numSectors; i++ {
+		if i < xlogCycleDataPerHdr {
+			copy(hdr[xlogCycleDataOffset+i*4:xlogCycleDataOffset+i*4+4], data[i*XLogSectorSize:i*XLogSectorSize+4])
+		} else {
+			extIdx := i - xlogCycleDataPerHdr
+			s := extIdx / xlogExtCycleDataPerHdr
+			k := extIdx % xlogExtCycleDataPerHdr
+			off := s*XLogSectorSize + xlogExtCycleDataOffset + k*4
+			copy(extHdr[off:off+4], data[i*XLogSectorSize:i*XLogSectorSize+4])
+		}
 		binary.BigEndian.PutUint32(data[i*XLogSectorSize:i*XLogSectorSize+4], 1) // stomp cycle
 	}
-	binary.LittleEndian.PutUint32(hdr[32:36], computeLogRecordCRC(hdr, nil, data))
-	return append(hdr, data...)
+	binary.LittleEndian.PutUint32(hdr[32:36], computeLogRecordCRC(hdr, extHdr, data))
+
+	out := make([]byte, 0, len(hdr)+len(extHdr)+len(data))
+	out = append(out, hdr...)
+	out = append(out, extHdr...)
+	out = append(out, data...)
+	return out
 }
 
-// computeLogRecordCRC computes the XFS v5 xlog_cksum (Castagnoli CRC32C over
-// sizeof(struct xlog_rec_header) = 328 bytes with h_crc at offset 32..36 zeroed,
-// followed by raw on-disk payload before cycle_data restoration).
-func computeLogRecordCRC(hdr, _ []byte, rawPayload []byte) uint32 {
-	const xlogRecHdrSize = 328
+// computeLogRecordCRC computes the XFS v5 xlog_cksum (Castagnoli CRC32C):
+//  1. sizeof(struct xlog_rec_header) = 328 bytes with h_crc (offset 32..36) zeroed
+//  2. For v2 logs > 32 KiB, sizeof(struct xlog_rec_ext_header) = 260 bytes per 512B ext header sector
+//  3. Raw on-disk payload before cycle_data restoration
+func computeLogRecordCRC(hdr, extHdr, rawPayload []byte) uint32 {
+	const (
+		xlogRecHdrSize    = 328
+		xlogRecExtHdrSize = 260 // xh_cycle (4B) + xh_cycle_data[64] (256B)
+	)
 	var zero [4]byte
 	hEnd := xlogRecHdrSize
 	if len(hdr) < hEnd {
@@ -630,6 +661,9 @@ func computeLogRecordCRC(hdr, _ []byte, rawPayload []byte) uint32 {
 	c := crc32.Update(0, castagnoliTable, hdr[:32])
 	c = crc32.Update(c, castagnoliTable, zero[:])
 	c = crc32.Update(c, castagnoliTable, hdr[36:hEnd])
+	for s := 0; s+xlogRecExtHdrSize <= len(extHdr); s += XLogSectorSize {
+		c = crc32.Update(c, castagnoliTable, extHdr[s:s+xlogRecExtHdrSize])
+	}
 	c = crc32.Update(c, castagnoliTable, rawPayload)
 	return c
 }

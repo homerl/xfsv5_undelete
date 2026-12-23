@@ -83,7 +83,7 @@ func TestTier2FourWayCrossVerification(t *testing.T) {
 	}
 
 	inodeBuf := make([]byte, 512)
-	got, ok := resolveTier2Low32(edge, "report_2026.pdf", cands, 1700050000, m, f, nil, fsbToOff, inodeBuf)
+	got, ok := resolveTier2Low32(edge, "report_2026.pdf", cands, false, 1700050000, m, f, nil, fsbToOff, inodeBuf)
 	if !ok {
 		t.Fatalf("expected Tier 2 four-way verification to resolve candidate")
 	}

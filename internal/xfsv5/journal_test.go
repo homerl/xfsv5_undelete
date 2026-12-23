@@ -179,4 +179,32 @@ func TestJournalEFILegacyFileRecovery(t *testing.T) {
 	if len(tornFiles) != 0 {
 		t.Fatalf("expected torn cycle record to be rejected, got %d snapshots", len(tornFiles))
 	}
+
+	// Verify > 32 KiB v2 log record with extended cycle_data header (xlog_rec_ext_header_t, 260B in CRC)
+	largePayload := make([]byte, 40*1024) // 80 sectors -> 1 primary + 1 extended header sector
+	copy(largePayload, payload.Bytes())
+	largeRec := BuildTestJournalRecord(uuid, 0x0000000100000090, largePayload)
+	var largeFiles []JournalFileSnapshot
+	if err := ScanJournalFull(bytes.NewReader(largeRec), 0, uint64(len(largeRec)), XLogSectorSize, uuid, uuid, true, nil, func(fs JournalFileSnapshot) error {
+		largeFiles = append(largeFiles, fs)
+		return nil
+	}); err != nil {
+		t.Fatalf("ScanJournalFull(>32KiB) failed: %v", err)
+	}
+	if len(largeFiles) != 1 || largeFiles[0].Ino != 8888 {
+		t.Fatalf("expected 1 EFI snapshot from >32KiB ext-header record, got %+v", largeFiles)
+	}
+
+	// Corrupt 1 byte inside the extended header's 260B area -> CRC must reject
+	badExt := make([]byte, len(largeRec))
+	copy(badExt, largeRec)
+	badExt[XLogSectorSize+10] ^= 0xff
+	var badExtFiles []JournalFileSnapshot
+	_ = ScanJournalFull(bytes.NewReader(badExt), 0, uint64(len(badExt)), XLogSectorSize, uuid, uuid, true, nil, func(fs JournalFileSnapshot) error {
+		badExtFiles = append(badExtFiles, fs)
+		return nil
+	})
+	if len(badExtFiles) != 0 {
+		t.Fatalf("expected corrupted ext-header CRC to be rejected, got %d snapshots", len(badExtFiles))
+	}
 }

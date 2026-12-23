@@ -316,6 +316,7 @@ type scanContext struct {
 	parseUnused     bool
 	checkpointBytes uint64
 	prog            *progress.Reporter
+	geomWarnOnce    sync.Once
 
 	sampleMu sync.Mutex
 	samples  []inoSample
@@ -454,6 +455,16 @@ func (c *scanContext) scanRange(r pack.ByteRange) error {
 				if backupSB, err := xfsv5.ParseSuperblock(blk); err == nil && backupSB.CRCValid && backupSB.EffectiveMetaUUID() == c.targetUUID {
 					c.writer.UpdateGeometry(backupSB)
 					c.maxIno.Store(backupSB.MaxIno())
+					if backupSB.BlockSize != c.blockSize || backupSB.DirBlockSize() != c.dirBlockSize || backupSB.InodeSize != c.inodeSize {
+						c.geomWarnOnce.Do(func() {
+							fmt.Fprintf(os.Stderr, "\nWARNING: backup superblock geometry differs from scan parameters "+
+								"(backup: block=%d dir_bsize=%d inode=%d; active scan: block=%d dir_bsize=%d inode=%d).\n"+
+								"         Recommend re-scanning with: -block-size %d -dir-bsize %d -inode-size %d\n",
+								backupSB.BlockSize, backupSB.DirBlockSize(), backupSB.InodeSize,
+								c.blockSize, c.dirBlockSize, c.inodeSize,
+								backupSB.BlockSize, backupSB.DirBlockSize(), backupSB.InodeSize)
+						})
+					}
 				}
 				continue
 			}

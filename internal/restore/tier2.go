@@ -21,6 +21,7 @@ func resolveTier2Low32(
 	edge fileEdgeItem,
 	name string,
 	candidates []pack.InodeRec,
+	hasActiveConflict bool,
 	parentCTime int64,
 	m pack.Manifest,
 	devFile *os.File,
@@ -31,10 +32,6 @@ func resolveTier2Low32(
 	var zero pack.InodeRec
 	if len(candidates) == 0 {
 		return zero, false
-	}
-	if len(candidates) == 1 {
-		// Unique match across the entire filesystem (since NumBuckets is a power of 2, low32 maps to the same bucket).
-		return candidates[0], true
 	}
 
 	var agShift uint
@@ -51,14 +48,20 @@ func resolveTier2Low32(
 
 	for i, cand := range candidates {
 		score := 0
+		sameAG := false
 
 		// 1. Same-AG locality
 		if hasAG {
 			candAG := cand.Ino >> agShift
 			if candAG == dirAG {
 				score += 40
+				sameAG = true
 			} else if absDiffUint64(candAG, dirAG) == 1 {
 				score += 10
+			} else if hasActiveConflict {
+				// If an active (reused) inode shares this low32, penalize far cross-AG candidates
+				// so they cannot win without strong Magic confirmation.
+				score -= 35
 			}
 		}
 
@@ -86,11 +89,21 @@ func resolveTier2Low32(
 			}
 		}
 
-		// 4. On-demand 512B Magic vs extension check (only executed when len(candidates) > 1)
+		// 4. On-demand 512B Magic vs extension check
+		magicScore := 0
 		if devFile != nil {
 			if hdr, ok := readFirst512Bytes(devFile, m, cand, journalExts, fsbToOff, inodeBuf); ok {
-				score += matchExtMagicScore(name, hdr)
+				magicScore = matchExtMagicScore(name, hdr)
+				score += magicScore
 			}
+		}
+
+		// Reject hard Magic mismatch or cross-AG active-conflict without Magic confirmation
+		if magicScore < 0 {
+			continue
+		}
+		if hasActiveConflict && hasAG && !sameAG && magicScore <= 0 {
+			continue
 		}
 
 		if score > bestScore {

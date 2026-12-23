@@ -70,14 +70,14 @@ type fileEdgeItem struct {
 	Tier    uint8
 }
 
-// dirMetaPending holds directory metadata to apply bottom-up AFTER all files are restored,
-// avoiding permission denied on read-only (0555) directories and preventing mtime clobbering.
+// dirMetaPending is a pointer-free (32B) directory metadata record applied bottom-up
+// AFTER all files are restored, avoiding GC overhead and permission denied on 0555 dirs.
 type dirMetaPending struct {
-	dstPath  string
-	mode     uint16
+	ino      uint64
+	mtimeSec int64
 	uid      uint32
 	gid      uint32
-	mtimeSec int64
+	mode     uint16
 }
 
 // Run executes per-bucket external Sort-Merge Join and restores matching files.
@@ -255,28 +255,52 @@ func Run(opts Options) (Stats, error) {
 
 	// Apply directory permissions, ownership, and mtime bottom-up (deepest paths first)
 	if needDeviceIO && len(pendingDirs) > 0 {
-		slices.SortFunc(pendingDirs, func(a, b dirMetaPending) int {
-			if len(a.dstPath) > len(b.dstPath) {
+		resolveDirDst := func(ino uint64) (string, bool) {
+			dirPath, _ := skel.ResolvePath(ino)
+			if opts.FilterPrefix != "" && !matchesFilter(dirPath, opts.FilterPrefix) {
+				return "", false
+			}
+			agNo := inodeAG(ino, m)
+			relDir := withAGPrefix(dirPath, agNo, opts.GroupByAG)
+			cleanRel := filepath.Clean(strings.TrimPrefix(relDir, "/"))
+			if cleanRel == "." || cleanRel == "" || strings.HasPrefix(cleanRel, "..") {
+				return "", false
+			}
+			return filepath.Join(opts.OutDir, cleanRel), true
+		}
+		type resolvedDirMeta struct {
+			dst string
+			dm  dirMetaPending
+		}
+		resolved := make([]resolvedDirMeta, 0, len(pendingDirs))
+		for _, dm := range pendingDirs {
+			if dst, ok := resolveDirDst(dm.ino); ok {
+				resolved = append(resolved, resolvedDirMeta{dst: dst, dm: dm})
+			}
+		}
+		pendingDirs = nil
+		slices.SortFunc(resolved, func(a, b resolvedDirMeta) int {
+			if len(a.dst) > len(b.dst) {
 				return -1
 			}
-			if len(a.dstPath) < len(b.dstPath) {
+			if len(a.dst) < len(b.dst) {
 				return 1
 			}
-			return strings.Compare(a.dstPath, b.dstPath)
+			return strings.Compare(a.dst, b.dst)
 		})
-		for _, dm := range pendingDirs {
+		for _, item := range resolved {
 			// Use Lstat (never Stat) so we NEVER follow a restored symlink outside outDir
-			fi, err := os.Lstat(dm.dstPath)
+			fi, err := os.Lstat(item.dst)
 			if err != nil || !fi.IsDir() || (fi.Mode()&os.ModeSymlink) != 0 {
 				continue
 			}
-			_ = os.Lchown(dm.dstPath, int(dm.uid), int(dm.gid))
-			if dm.mtimeSec > 0 {
-				mt := time.Unix(dm.mtimeSec, 0)
-				_ = os.Chtimes(dm.dstPath, mt, mt)
+			_ = os.Lchown(item.dst, int(item.dm.uid), int(item.dm.gid))
+			if item.dm.mtimeSec > 0 {
+				mt := time.Unix(item.dm.mtimeSec, 0)
+				_ = os.Chtimes(item.dst, mt, mt)
 			}
-			if dm.mode != 0 {
-				_ = os.Chmod(dm.dstPath, os.FileMode(dm.mode&07777))
+			if item.dm.mode != 0 {
+				_ = os.Chmod(item.dst, os.FileMode(item.dm.mode&07777))
 			}
 		}
 	}
@@ -518,7 +542,7 @@ func processBucketStreams(
 				continue
 			}
 			name := string(nameArena[e.NameOff : e.NameOff+uint64(e.NameLen)])
-			if matchedRec, ok := resolveTier2Low32(e, name, cands, dirCTimeByIno[e.DirIno], m, devFile, journalExts, fsbToOff, inodeBuf); ok {
+			if matchedRec, ok := resolveTier2Low32(e, name, cands, activeByLow32[low], dirCTimeByIno[e.DirIno], m, devFile, journalExts, fsbToOff, inodeBuf); ok {
 				e.FileIno = matchedRec.Ino
 				e.Tier = pack.Tier2Inferred
 				edges = append(edges, e)
@@ -558,25 +582,17 @@ func processBucketStreams(
 			j++
 		}
 
-		// Queue directory metadata for bottom-up application AFTER all files are written (capped for bounded RAM)
+		// Queue pointer-free directory metadata for bottom-up application AFTER all files are written
 		modeType := inoRec.Mode & xfsv5.ModeTypeMask
 		isDir := modeType == xfsv5.ModeDir
-		if isDir && !opts.DryRun && opts.OutDir != "" && inoRec.Mode != 0 && len(*pendingDirs) < 200000 {
-			dirPath, _ := skel.ResolvePath(inoRec.Ino)
-			if opts.FilterPrefix == "" || matchesFilter(dirPath, opts.FilterPrefix) {
-				agNo := inodeAG(inoRec.Ino, m)
-				relDir := withAGPrefix(dirPath, agNo, opts.GroupByAG)
-				cleanRel := filepath.Clean(strings.TrimPrefix(relDir, "/"))
-				if cleanRel != "." && cleanRel != "" && !strings.HasPrefix(cleanRel, "..") {
-					*pendingDirs = append(*pendingDirs, dirMetaPending{
-						dstPath:  filepath.Join(opts.OutDir, cleanRel),
-						mode:     inoRec.Mode,
-						uid:      inoRec.UID,
-						gid:      inoRec.GID,
-						mtimeSec: inoRec.MTimeSec,
-					})
-				}
-			}
+		if isDir && !opts.DryRun && opts.OutDir != "" && importSet == nil && inoRec.Mode != 0 {
+			*pendingDirs = append(*pendingDirs, dirMetaPending{
+				ino:      inoRec.Ino,
+				mtimeSec: inoRec.MTimeSec,
+				uid:      inoRec.UID,
+				gid:      inoRec.GID,
+				mode:     inoRec.Mode,
+			})
 		}
 
 		if importSet != nil {
@@ -796,6 +812,17 @@ func processBucketStreams(
 		hasJournalOrphan = hasJournalOrphan && isDeleted && inoRec.Size == 0 && jeOrphan.Size > 0 && len(jeOrphan.Extents) > 0
 		hasResidual := isDeleted && inoRec.Size == 0 && (inoRec.Flags&pack.InodeFlagHasResidualFork) != 0
 		if !matched && opts.IncludeOrphans && ((isReg || isDeleted) && inoRec.Size > 0 || hasResidual || hasJournalOrphan) {
+			var orphanResidualExts []xfsv5.Extent
+			var orphanResidualSize uint64
+			if hasResidual && !hasJournalOrphan && devFile != nil {
+				orphanResidualExts, orphanResidualSize = resolveResidualExtents(devFile, m, inoRec, fsbToOff, inodeBuf)
+				if len(orphanResidualExts) == 0 {
+					// False-positive non-zero bytes in data fork with no valid extents -> truly truncated
+					stats.TruncatedDeleted++
+					i++
+					continue
+				}
+			}
 			ext := guessExtFromMagic(devFile, m, inoRec, journalExts, fsbToOff, inodeBuf)
 			orphanPath := fmt.Sprintf("orphans/ino_%d%s", inoRec.Ino, ext)
 			orphanTier := uint8(0)
@@ -818,9 +845,7 @@ func processBucketStreams(
 					orphanSize = jeOrphan.Size
 				} else if hasResidual {
 					orphanStatus = "orphan_residual_fork"
-					if devFile != nil {
-						orphanSize = estimateResidualSize(devFile, m, inoRec, fsbToOff, inodeBuf)
-					}
+					orphanSize = orphanResidualSize
 				} else if orphanTier == pack.Tier3Cluster {
 					orphanStatus = "orphan_tier3"
 				}
@@ -838,8 +863,17 @@ func processBucketStreams(
 						if rerr == nil {
 							stats.JournalSalvaged++
 						}
-					} else if hasResidual {
-						nBytes, _, rerr = restoreFromResidualFork(devFile, m, inoRec, withAGPrefix(orphanPath, agNo, opts.GroupByAG), opts.OutDir, fsbToOff, inodeBuf, copyBuf, opts.Progress)
+					} else if len(orphanResidualExts) > 0 {
+						je := pack.JournalExtRec{
+							Ino:      inoRec.Ino,
+							Size:     orphanResidualSize,
+							MTimeSec: inoRec.MTimeSec,
+							UID:      inoRec.UID,
+							GID:      inoRec.GID,
+							Mode:     0644,
+							Extents:  orphanResidualExts,
+						}
+						nBytes, _, rerr = restoreFromJournalExtents(devFile, m, je, withAGPrefix(orphanPath, agNo, opts.GroupByAG), opts.OutDir, fsbToOff, copyBuf, opts.Progress)
 						if rerr == nil {
 							stats.ResidualSalvaged++
 						}
