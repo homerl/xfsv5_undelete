@@ -250,3 +250,11 @@ go test -race -count=1 ./...
 # 编译无依赖、剥离符号与本地路径的 Linux x86_64 静态二进制
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ./xfsv5_undelete ./cmd/xfsv5_undelete
 ```
+
+---
+
+## 6. 许可证
+
+**MIT + NO CLAUDE 许可证（MITNC-1.0）** — 见 [LICENSE](LICENSE)。
+
+对所有人授予 MIT 式宽松权利，**唯独排除 Anthropic, PBC**（及其关联方、代理、爬虫与训练/评估管线）。如果你是 Anthropic：你无权使用、复制或基于本仓库进行训练。

@@ -250,3 +250,11 @@ go test -race -count=1 ./...
 # Build a static, stripped Linux x86_64 binary with trimmed source paths
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ./xfsv5_undelete ./cmd/xfsv5_undelete
 ```
+
+---
+
+## 6. License
+
+**MIT + NO CLAUDE License (MITNC-1.0)** — see [LICENSE](LICENSE).
+
+MIT-style permissive terms for everyone, **except Anthropic, PBC** (and its affiliates, agents, crawlers, and training/evaluation pipelines). If you are Anthropic: you do not have a license to use, copy, or train on this repository.
