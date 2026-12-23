@@ -1,3 +1,8 @@
+// Copyright (c) 2026 homerl
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+//
+// MIT + NO CLAUDE License (MITNC-1.0) - see LICENSE.
+
 package main
 
 import "testing"
