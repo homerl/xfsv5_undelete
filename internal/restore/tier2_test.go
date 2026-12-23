@@ -114,3 +114,24 @@ func TestUniqueDstPathBlocksSymlinkTraversal(t *testing.T) {
 		t.Fatalf("symlink traversal escaped outDir into %s!", outside)
 	}
 }
+
+func TestIsMostlyTextShortNulPadded(t *testing.T) {
+	// 40-byte config file padded with trailing NULs to 512B (deleted residual_fork / EFI)
+	buf := make([]byte, 512)
+	copy(buf, "server:\n  port: 8080\n  mode: production\n")
+	if !isMostlyText(buf) {
+		t.Fatalf("expected NUL-padded short text to be recognized as text")
+	}
+	if score := matchExtMagicScore("config.yaml", buf); score <= 0 {
+		t.Fatalf("expected positive magic score for NUL-padded .yaml, got %d", score)
+	}
+	// Embedded NUL in middle must still be rejected as binary
+	buf[10] = 0
+	if isMostlyText(buf) {
+		t.Fatalf("expected buffer with interior NUL to be rejected as binary")
+	}
+	// All-zero block must be rejected
+	if isMostlyText(make([]byte, 512)) {
+		t.Fatalf("expected all-zero buffer to be rejected")
+	}
+}

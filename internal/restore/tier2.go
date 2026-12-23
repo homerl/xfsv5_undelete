@@ -242,16 +242,18 @@ func matchExtMagicScore(name string, hdr []byte) int {
 }
 
 func isMostlyText(b []byte) bool {
-	if len(b) == 0 || !utf8.Valid(b) {
+	// Strip block-aligned trailing NUL padding (common on deleted residual_fork / EFI files < 512B).
+	trimmed := bytes.TrimRight(b, "\x00")
+	if len(trimmed) == 0 || bytes.IndexByte(trimmed, 0) >= 0 || !utf8.Valid(trimmed) {
 		return false
 	}
 	printable := 0
-	for _, c := range b {
+	for _, c := range trimmed {
 		if c == '\n' || c == '\r' || c == '\t' || (c >= 0x20 && c <= 0x7e) || c >= 0x80 {
 			printable++
 		}
 	}
-	return printable*10 >= len(b)*9
+	return printable*10 >= len(trimmed)*9
 }
 
 func log2Uint64(v uint64) uint {
