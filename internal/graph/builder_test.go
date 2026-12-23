@@ -13,7 +13,10 @@ func TestBuildLow32DeletedDirResolutionAndTierIsolation(t *testing.T) {
 	dir := t.TempDir()
 	// Simulate >32-bit 492TiB filesystem: AGShift = 28 + 3 = 31 (each AG = 1<<31 inos)
 	m := pack.Manifest{
+		ScanMode:     "full",
 		UUID:         "9426b17f-8b64-44fa-bff8-8672e209b6fe",
+		DeviceSize:   uint64(1) << 40,
+		Ranges:       []pack.ByteRange{{Start: 0, End: uint64(1) << 40}},
 		BlockSize:    4096,
 		DirBlockSize: 4096,
 		InodeSize:    512,

@@ -82,6 +82,12 @@ func processBucketFilesRecursive(
 	if fi, err := os.Stat(fePath); err == nil {
 		diskBytes += uint64(fi.Size())
 	}
+	if depth == 0 {
+		jextPath := filepath.Join(opts.PackDir, "journal_extents", fmt.Sprintf("b_%03d.bin", bucket))
+		if fi, err := os.Stat(jextPath); err == nil {
+			diskBytes += uint64(fi.Size())
+		}
+	}
 
 	if diskBytes == 0 {
 		return nil

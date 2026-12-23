@@ -265,7 +265,9 @@ func Run(opts Options) (Stats, error) {
 			return strings.Compare(a.dstPath, b.dstPath)
 		})
 		for _, dm := range pendingDirs {
-			if _, err := os.Stat(dm.dstPath); err != nil {
+			// Use Lstat (never Stat) so we NEVER follow a restored symlink outside outDir
+			fi, err := os.Lstat(dm.dstPath)
+			if err != nil || !fi.IsDir() || (fi.Mode()&os.ModeSymlink) != 0 {
 				continue
 			}
 			_ = os.Lchown(dm.dstPath, int(dm.uid), int(dm.gid))
@@ -479,24 +481,30 @@ func processBucketStreams(
 	}
 
 	if len(pendingLow32Edges) > 0 {
+		fullDisk := m.ScanMode == "full" && m.DeviceSize > 0 && len(m.Ranges) == 1 && m.Ranges[0].Start == 0 && m.Ranges[0].End >= m.DeviceSize
 		deletedByLow32 := make(map[uint32][]pack.InodeRec)
+		activeByLow32 := make(map[uint32]bool)
 		dirCTimeByIno := make(map[uint64]int64)
 		for _, rec := range inodes {
 			if rec.Mode == 0 {
 				low := uint32(rec.Ino)
 				deletedByLow32[low] = append(deletedByLow32[low], rec)
-			} else if (rec.Mode & xfsv5.ModeTypeMask) == xfsv5.ModeDir {
-				dirCTimeByIno[rec.Ino] = rec.CTimeSec
+			} else {
+				activeByLow32[uint32(rec.Ino)] = true
+				if (rec.Mode & xfsv5.ModeTypeMask) == xfsv5.ModeDir {
+					dirCTimeByIno[rec.Ino] = rec.CTimeSec
+				}
 			}
 		}
 		for _, e := range pendingLow32Edges {
-			cands := deletedByLow32[uint32(e.FileIno)]
+			low := uint32(e.FileIno)
+			cands := deletedByLow32[low]
 			if len(cands) == 0 {
 				continue
 			}
 			isBadCRC := (e.Flags & pack.EdgeFlagBadCRC) != 0
-			if len(cands) == 1 {
-				// Unique low-32 match across all deleted inodes -> Tier 1 deterministic (SPEC §4)
+			// Promote to Tier 1 ONLY when the scan covers the full disk AND no active (reused) inode shares this low32
+			if len(cands) == 1 && fullDisk && !activeByLow32[low] {
 				e.FileIno = cands[0].Ino
 				if !isBadCRC {
 					e.Tier = pack.Tier1Certain
@@ -550,13 +558,15 @@ func processBucketStreams(
 			j++
 		}
 
-		// Queue directory metadata for bottom-up application AFTER all files are written
+		// Queue directory metadata for bottom-up application AFTER all files are written (capped for bounded RAM)
 		modeType := inoRec.Mode & xfsv5.ModeTypeMask
 		isDir := modeType == xfsv5.ModeDir
-		if isDir && !opts.DryRun && opts.OutDir != "" && inoRec.Mode != 0 {
+		if isDir && !opts.DryRun && opts.OutDir != "" && inoRec.Mode != 0 && len(*pendingDirs) < 200000 {
 			dirPath, _ := skel.ResolvePath(inoRec.Ino)
 			if opts.FilterPrefix == "" || matchesFilter(dirPath, opts.FilterPrefix) {
-				cleanRel := filepath.Clean(strings.TrimPrefix(dirPath, "/"))
+				agNo := inodeAG(inoRec.Ino, m)
+				relDir := withAGPrefix(dirPath, agNo, opts.GroupByAG)
+				cleanRel := filepath.Clean(strings.TrimPrefix(relDir, "/"))
 				if cleanRel != "." && cleanRel != "" && !strings.HasPrefix(cleanRel, "..") {
 					*pendingDirs = append(*pendingDirs, dirMetaPending{
 						dstPath:  filepath.Join(opts.OutDir, cleanRel),
@@ -589,13 +599,14 @@ func processBucketStreams(
 
 		matched := false
 		if !isDir && len(inoEdges) > 0 {
-			// Deduplicate (DirIno, Name) for accurate linkCount and pick the highest-priority edge
-			// matching FilterPrefix (so hardlinks with a matching secondary path are never skipped).
+			// Deduplicate (DirIno, Name) for accurate linkCount: prefer active on-disk links so a renamed file
+			// with a historical Journal edge does not inflate linkCount; also check all edges against FilterPrefix.
 			type dirNameKey struct {
 				dirIno uint64
 				name   string
 			}
-			seenLinks := make(map[dirNameKey]struct{}, len(inoEdges))
+			activeLinks := make(map[dirNameKey]struct{})
+			allLinks := make(map[dirNameKey]struct{}, len(inoEdges))
 			var bestEdge fileEdgeItem
 			var bestFullPath string
 			hasBest := false
@@ -607,7 +618,11 @@ func processBucketStreams(
 				}
 				hasAnyNonDir = true
 				eName := string(nameArena[e.NameOff : e.NameOff+uint64(e.NameLen)])
-				seenLinks[dirNameKey{dirIno: e.DirIno, name: eName}] = struct{}{}
+				k := dirNameKey{dirIno: e.DirIno, name: eName}
+				allLinks[k] = struct{}{}
+				if (e.Flags & (pack.EdgeFlagDeleted | pack.EdgeFlagJournal)) == 0 {
+					activeLinks[k] = struct{}{}
+				}
 				if !hasBest {
 					eDir, _ := skel.ResolvePath(e.DirIno)
 					ePath := joinCleanPath(eDir, eName)
@@ -618,144 +633,158 @@ func processBucketStreams(
 					}
 				}
 			}
-			linkCount := len(seenLinks)
+			linkCount := len(activeLinks)
+			if linkCount == 0 {
+				linkCount = len(allLinks)
+			}
 
 			if hasAnyNonDir && !hasBest {
 				stats.SkippedFiles++
 				matched = true
 			} else if hasBest {
 				fullPath := bestFullPath
-				if false {
-					stats.SkippedFiles++
-					matched = true
-				} else {
-					stats.MatchedFiles++
-					matched = true
+				stats.MatchedFiles++
+				matched = true
 
-					effSize := inoRec.Size
-					effMTime := inoRec.MTimeSec
-					status := "active"
-					switch {
-					case isSymlink:
-						status = "symlink"
-					case isDeleted && inoRec.Size == 0:
-						if je, ok := journalExts[inoRec.Ino]; ok && je.Size > 0 && len(je.Extents) > 0 {
-							effSize = je.Size
-							if je.MTimeSec > 0 {
-								effMTime = je.MTimeSec
-							}
-							status = "journal_salvaged"
-						} else if (inoRec.Flags & pack.InodeFlagHasResidualFork) != 0 {
-							status = "residual_fork"
-							if devFile != nil {
-								effSize = estimateResidualSize(devFile, m, inoRec, fsbToOff, inodeBuf)
+				effSize := inoRec.Size
+				effMTime := inoRec.MTimeSec
+				status := "active"
+				var cachedResidualExts []xfsv5.Extent
+				var cachedResidualSize uint64
+				switch {
+				case isSymlink:
+					status = "symlink"
+				case isDeleted && inoRec.Size == 0:
+					if je, ok := journalExts[inoRec.Ino]; ok && je.Size > 0 && len(je.Extents) > 0 {
+						effSize = je.Size
+						if je.MTimeSec > 0 {
+							effMTime = je.MTimeSec
+						}
+						status = "journal_salvaged"
+					} else if (inoRec.Flags & pack.InodeFlagHasResidualFork) != 0 {
+						if devFile != nil {
+							cachedResidualExts, cachedResidualSize = resolveResidualExtents(devFile, m, inoRec, fsbToOff, inodeBuf)
+							if len(cachedResidualExts) > 0 {
+								status = "residual_fork"
+								effSize = cachedResidualSize
+							} else {
+								status = "truncated"
 							}
 						} else {
-							status = "truncated"
+							status = "residual_fork"
 						}
-					case isDeleted:
-						status = "deleted"
-					case !isReg:
-						status = "special"
+					} else {
+						status = "truncated"
 					}
+				case isDeleted:
+					status = "deleted"
+				case !isReg:
+					status = "special"
+				}
 
-					agNo := inodeAG(inoRec.Ino, m)
-					agCounts[agNo]++
-					restoreRelPath := withAGPrefix(fullPath, agNo, opts.GroupByAG)
+				agNo := inodeAG(inoRec.Ino, m)
+				agCounts[agNo]++
+				restoreRelPath := withAGPrefix(fullPath, agNo, opts.GroupByAG)
 
-					if tsvBuf != nil {
-						if _, err := fmt.Fprintf(tsvBuf, "%d\t%d\t%d\t%s\t%s\t%d\t%d\t%s\n",
-							inoRec.Ino, agNo, effSize, formatMTime(effMTime), status, bestEdge.Tier, linkCount, graph.EscapeTSV(fullPath)); err != nil {
-							return err
+				if tsvBuf != nil {
+					if _, err := fmt.Fprintf(tsvBuf, "%d\t%d\t%d\t%s\t%s\t%d\t%d\t%s\n",
+						inoRec.Ino, agNo, effSize, formatMTime(effMTime), status, bestEdge.Tier, linkCount, graph.EscapeTSV(fullPath)); err != nil {
+						return err
+					}
+				}
+
+				if !opts.DryRun && devFile != nil && opts.OutDir != "" {
+					var restoredPrimaryPath string
+					switch {
+					case isSymlink:
+						if err := restoreSymlink(devFile, m, inoRec, restoreRelPath, opts.OutDir, fsbToOff, inodeBuf); err != nil {
+							stats.FailedFiles++
+						} else {
+							stats.RestoredSymlinks++
 						}
-					}
-
-					if !opts.DryRun && devFile != nil && opts.OutDir != "" {
-						var restoredPrimaryPath string
-						switch {
-						case isSymlink:
-							if err := restoreSymlink(devFile, m, inoRec, restoreRelPath, opts.OutDir, fsbToOff, inodeBuf); err != nil {
-								stats.FailedFiles++
-							} else {
-								stats.RestoredSymlinks++
-							}
-						case isDeleted && inoRec.Size == 0:
-							if je, ok := journalExts[inoRec.Ino]; ok && je.Size > 0 && len(je.Extents) > 0 {
-								nBytes, dstP, err := restoreFromJournalExtents(devFile, m, je, restoreRelPath, opts.OutDir, fsbToOff, copyBuf, opts.Progress)
-								if err != nil {
-									stats.FailedFiles++
-								} else {
-									restoredPrimaryPath = dstP
-									stats.RestoredFiles++
-									stats.JournalSalvaged++
-									stats.BytesRestored += nBytes
-									opts.Progress.AddItems(1)
-								}
-							} else if (inoRec.Flags & pack.InodeFlagHasResidualFork) != 0 {
-								nBytes, dstP, err := restoreFromResidualFork(devFile, m, inoRec, restoreRelPath, opts.OutDir, fsbToOff, inodeBuf, copyBuf, opts.Progress)
-								if errors.Is(err, errTruncatedOnDisk) {
-									stats.TruncatedDeleted++
-								} else if err != nil {
-									stats.FailedFiles++
-								} else {
-									restoredPrimaryPath = dstP
-									stats.RestoredFiles++
-									stats.ResidualSalvaged++
-									stats.BytesRestored += nBytes
-									opts.Progress.AddItems(1)
-								}
-							} else {
-								stats.TruncatedDeleted++
-							}
-						case isReg || isDeleted:
-							nBytes, dstP, err := restoreSingleFile(devFile, m, inoRec, restoreRelPath, opts.OutDir, fsbToOff, inodeBuf, copyBuf, opts.Progress)
-							if errors.Is(err, errTruncatedOnDisk) {
-								if je, ok := journalExts[inoRec.Ino]; ok && je.Size > 0 && len(je.Extents) > 0 {
-									jnBytes, jDst, jErr := restoreFromJournalExtents(devFile, m, je, restoreRelPath, opts.OutDir, fsbToOff, copyBuf, opts.Progress)
-									if jErr == nil {
-										restoredPrimaryPath = jDst
-										stats.RestoredFiles++
-										stats.JournalSalvaged++
-										stats.BytesRestored += jnBytes
-										opts.Progress.AddItems(1)
-									} else {
-										stats.TruncatedDeleted++
-									}
-								} else {
-									stats.TruncatedDeleted++
-								}
-							} else if err != nil {
+					case isDeleted && inoRec.Size == 0:
+						if je, ok := journalExts[inoRec.Ino]; ok && je.Size > 0 && len(je.Extents) > 0 {
+							nBytes, dstP, err := restoreFromJournalExtents(devFile, m, je, restoreRelPath, opts.OutDir, fsbToOff, copyBuf, opts.Progress)
+							if err != nil {
 								stats.FailedFiles++
 							} else {
 								restoredPrimaryPath = dstP
 								stats.RestoredFiles++
+								stats.JournalSalvaged++
 								stats.BytesRestored += nBytes
 								opts.Progress.AddItems(1)
 							}
-						default:
-							stats.SpecialSkipped++
+						} else if len(cachedResidualExts) > 0 {
+							je := pack.JournalExtRec{
+								Ino:      inoRec.Ino,
+								Size:     cachedResidualSize,
+								MTimeSec: inoRec.MTimeSec,
+								UID:      inoRec.UID,
+								GID:      inoRec.GID,
+								Mode:     0644,
+								Extents:  cachedResidualExts,
+							}
+							nBytes, dstP, err := restoreFromJournalExtents(devFile, m, je, restoreRelPath, opts.OutDir, fsbToOff, copyBuf, opts.Progress)
+							if err != nil {
+								stats.FailedFiles++
+							} else {
+								restoredPrimaryPath = dstP
+								stats.RestoredFiles++
+								stats.ResidualSalvaged++
+								stats.BytesRestored += nBytes
+								opts.Progress.AddItems(1)
+							}
+						} else {
+							stats.TruncatedDeleted++
 						}
+					case isReg || isDeleted:
+						nBytes, dstP, err := restoreSingleFile(devFile, m, inoRec, restoreRelPath, opts.OutDir, fsbToOff, inodeBuf, copyBuf, opts.Progress)
+						if errors.Is(err, errTruncatedOnDisk) {
+							if je, ok := journalExts[inoRec.Ino]; ok && je.Size > 0 && len(je.Extents) > 0 {
+								jnBytes, jDst, jErr := restoreFromJournalExtents(devFile, m, je, restoreRelPath, opts.OutDir, fsbToOff, copyBuf, opts.Progress)
+								if jErr == nil {
+									restoredPrimaryPath = jDst
+									stats.RestoredFiles++
+									stats.JournalSalvaged++
+									stats.BytesRestored += jnBytes
+									opts.Progress.AddItems(1)
+								} else {
+									stats.TruncatedDeleted++
+								}
+							} else {
+								stats.TruncatedDeleted++
+							}
+						} else if err != nil {
+							stats.FailedFiles++
+						} else {
+							restoredPrimaryPath = dstP
+							stats.RestoredFiles++
+							stats.BytesRestored += nBytes
+							opts.Progress.AddItems(1)
+						}
+					default:
+						stats.SpecialSkipped++
+					}
 
-						// Recreate additional active hardlink paths via os.Link when multiple active edges point to the same inode
-						if restoredPrimaryPath != "" && linkCount > 1 {
-							seenPaths := map[string]struct{}{fullPath: {}}
-							for _, e := range inoEdges {
-								if e.FType == xfsv5.FTypeDir || (e.Flags&(pack.EdgeFlagDeleted|pack.EdgeFlagJournal)) != 0 {
-									continue
-								}
-								eName := string(nameArena[e.NameOff : e.NameOff+uint64(e.NameLen)])
-								eDir, _ := skel.ResolvePath(e.DirIno)
-								ePath := joinCleanPath(eDir, eName)
-								if _, dup := seenPaths[ePath]; dup {
-									continue
-								}
-								if opts.FilterPrefix != "" && !matchesFilter(ePath, opts.FilterPrefix) {
-									continue
-								}
-								seenPaths[ePath] = struct{}{}
-								if linkDst, err := uniqueDstPath(opts.OutDir, withAGPrefix(ePath, agNo, opts.GroupByAG), inoRec.Ino); err == nil {
-									_ = os.Link(restoredPrimaryPath, linkDst)
-								}
+					// Recreate additional active hardlink paths via os.Link when multiple active edges point to the same inode
+					if restoredPrimaryPath != "" && linkCount > 1 {
+						seenPaths := map[string]struct{}{fullPath: {}}
+						for _, e := range inoEdges {
+							if e.FType == xfsv5.FTypeDir || (e.Flags&(pack.EdgeFlagDeleted|pack.EdgeFlagJournal)) != 0 {
+								continue
+							}
+							eName := string(nameArena[e.NameOff : e.NameOff+uint64(e.NameLen)])
+							eDir, _ := skel.ResolvePath(e.DirIno)
+							ePath := joinCleanPath(eDir, eName)
+							if _, dup := seenPaths[ePath]; dup {
+								continue
+							}
+							if opts.FilterPrefix != "" && !matchesFilter(ePath, opts.FilterPrefix) {
+								continue
+							}
+							seenPaths[ePath] = struct{}{}
+							if linkDst, err := uniqueDstPath(opts.OutDir, withAGPrefix(ePath, agNo, opts.GroupByAG), inoRec.Ino); err == nil {
+								_ = os.Link(restoredPrimaryPath, linkDst)
 							}
 						}
 					}
@@ -930,16 +959,30 @@ func uniqueDstPath(outDir, relPath string, ino uint64) (string, error) {
 		return "", fmt.Errorf("unsafe path %q", relPath)
 	}
 	// Guard against symlink traversal: ensure no existing parent component under outDir is a symlink.
-	// If a previously restored symlink occupies a parent directory slot, isolate this file safely under outDir.
+	// If a previously restored symlink or file occupies a parent directory slot, isolate deterministically
+	// under _dir_conflict__<name> (keeping all sibling files grouped together) and re-verify via Lstat.
 	parts := strings.Split(cleanRel, string(os.PathSeparator))
 	cur := outDir
 	for i := 0; i < len(parts)-1; i++ {
-		next := filepath.Join(cur, parts[i])
-		if fi, err := os.Lstat(next); err == nil {
-			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-				parts[i] = fmt.Sprintf("dir_%d__%s", ino, parts[i])
-				next = filepath.Join(cur, parts[i])
+		seg := parts[i]
+		next := filepath.Join(cur, seg)
+		for attempt := 0; attempt < 8; attempt++ {
+			fi, err := os.Lstat(next)
+			if err != nil {
+				break // does not exist yet; safe to Mkdir
 			}
+			if fi.IsDir() && (fi.Mode()&os.ModeSymlink) == 0 {
+				break // real directory; safe to descend
+			}
+			if attempt == 0 {
+				seg = "_dir_conflict__" + parts[i]
+			} else {
+				seg = fmt.Sprintf("_dir_conflict_%d__%s", attempt, parts[i])
+			}
+			next = filepath.Join(cur, seg)
+		}
+		if fi, err := os.Lstat(next); err == nil && (!fi.IsDir() || (fi.Mode()&os.ModeSymlink) != 0) {
+			return "", fmt.Errorf("unsafe symlink parent collision at %q", next)
 		}
 		if err := os.MkdirAll(next, 0755); err != nil {
 			return "", err
@@ -1262,24 +1305,24 @@ func restoreFromResidualFork(
 	return restoreFromJournalExtents(devFile, m, je, relPath, outDir, fsbToOff, copyBuf, prog)
 }
 
-// estimateResidualSize computes the block-aligned byte size of a deleted residual_fork inode
-// so dump TSV displays a useful non-zero size for filtering.
-func estimateResidualSize(
+// resolveResidualExtents decodes untouched residual extents (FMT_EXTENTS or FMT_BTREE) from a deleted
+// inode once and returns both the extents and their block-aligned byte size.
+func resolveResidualExtents(
 	devFile *os.File,
 	m pack.Manifest,
 	rec pack.InodeRec,
 	fsbToOff xfsv5.FSBConverter,
 	inodeBuf []byte,
-) uint64 {
+) ([]xfsv5.Extent, uint64) {
 	if devFile == nil || m.AGBlocks == 0 || m.BlockSize == 0 {
-		return 0
+		return nil, 0
 	}
 	if _, err := devFile.ReadAt(inodeBuf, int64(rec.DiskOffset)); err != nil {
-		return 0
+		return nil, 0
 	}
 	d, err := xfsv5.ParseDinode(inodeBuf)
 	if err != nil {
-		return 0
+		return nil, 0
 	}
 	var exts []xfsv5.Extent
 	if d.Format == xfsv5.DinodeFmtBTree {
@@ -1290,13 +1333,27 @@ func estimateResidualSize(
 			exts = xfsv5.ParseResidualBTreeExtents(devFile, inodeBuf, d, m.BlockSize, m.AGCount, m.AGBlocks, m.AGBlkLog, fsbToOff)
 		}
 	}
+	if len(exts) == 0 {
+		return nil, 0
+	}
 	var maxEndBlk uint64
 	for _, e := range exts {
 		if end := e.StartOff + uint64(e.BlockCount); end > maxEndBlk {
 			maxEndBlk = end
 		}
 	}
-	return maxEndBlk * uint64(m.BlockSize)
+	return exts, maxEndBlk * uint64(m.BlockSize)
+}
+
+func estimateResidualSize(
+	devFile *os.File,
+	m pack.Manifest,
+	rec pack.InodeRec,
+	fsbToOff xfsv5.FSBConverter,
+	inodeBuf []byte,
+) uint64 {
+	_, sz := resolveResidualExtents(devFile, m, rec, fsbToOff, inodeBuf)
+	return sz
 }
 
 func inodeAG(ino uint64, m pack.Manifest) int64 {

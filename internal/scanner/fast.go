@@ -404,6 +404,15 @@ func emitDir3Edges(w *pack.Writer, db *xfsv5.Dir3Block, maxIno uint64, allowTier
 		}); err != nil {
 			return err
 		}
+	} else if db.Owner != 0 {
+		if err := w.WriteDirEdge(pack.DirEdgeRec{
+			ParentIno: 0,
+			DirIno:    db.Owner,
+			Flags:     baseFlags | pack.EdgeFlagDotDot,
+			Tier:      baseTier,
+		}); err != nil {
+			return err
+		}
 	}
 	for _, e := range db.Entries {
 		flags := baseFlags

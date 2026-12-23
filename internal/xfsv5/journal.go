@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"io"
 )
 
@@ -241,7 +242,7 @@ func ScanJournalWithProgress(
 		hLen := uint64(binary.BigEndian.Uint32(hdrBuf[12:16]))
 		lsn := binary.BigEndian.Uint64(hdrBuf[16:24])
 		hFmt := binary.BigEndian.Uint32(hdrBuf[xlogFmtOffset : xlogFmtOffset+4])
-		if hLen == 0 || hLen > 1024*1024 || (hLen%XLogSectorSize) != 0 {
+		if hCycle == 0 || hLen == 0 || hLen > 1024*1024 || (hLen%XLogSectorSize) != 0 {
 			pos += logSectSize
 			if onProgress != nil {
 				onProgress(logSectSize)
@@ -283,8 +284,9 @@ func ScanJournalWithProgress(
 		for i := 0; i < inlineCount; i++ {
 			copy(cycleData[i][:], hdrBuf[xlogCycleDataOffset+i*4:xlogCycleDataOffset+i*4+4])
 		}
+		var extBuf []byte
 		if hdrSectors > 1 {
-			extBuf := make([]byte, (hdrSectors-1)*XLogSectorSize)
+			extBuf = make([]byte, (hdrSectors-1)*XLogSectorSize)
 			if _, err := r.ReadAt(extBuf, int64(logOffset+pos+XLogSectorSize)); err != nil {
 				pos += logSectSize
 				if onProgress != nil {
@@ -313,14 +315,23 @@ func ScanJournalWithProgress(
 			continue
 		}
 
+		// Verify xlog_rec_header_t h_crc (offset 32..36, __le32 Castagnoli CRC32C over header + ext headers + raw payload)
+		if storedCRC := binary.LittleEndian.Uint32(hdrBuf[32:36]); storedCRC != 0 {
+			if computeLogRecordCRC(hdrBuf, extBuf, payload) != storedCRC {
+				pos += logSectSize
+				if onProgress != nil {
+					onProgress(logSectSize)
+				}
+				continue
+			}
+		}
+
 		// Verify per-sector cycle consistency (reject torn wrap-around records where newer wrap overwrote part of payload)
 		cycleValid := true
-		if hCycle != 0 {
-			for i := 0; i < numDataSectors; i++ {
-				if binary.BigEndian.Uint32(payload[i*XLogSectorSize:i*XLogSectorSize+4]) != hCycle {
-					cycleValid = false
-					break
-				}
+		for i := 0; i < numDataSectors; i++ {
+			if binary.BigEndian.Uint32(payload[i*XLogSectorSize:i*XLogSectorSize+4]) != hCycle {
+				cycleValid = false
+				break
 			}
 		}
 		if !cycleValid {
@@ -602,7 +613,25 @@ func BuildTestJournalRecord(sbUUID UUID, lsn uint64, payload []byte) []byte {
 		copy(hdr[xlogCycleDataOffset+i*4:xlogCycleDataOffset+i*4+4], data[i*XLogSectorSize:i*XLogSectorSize+4])
 		binary.BigEndian.PutUint32(data[i*XLogSectorSize:i*XLogSectorSize+4], 1) // stomp cycle
 	}
+	binary.LittleEndian.PutUint32(hdr[32:36], computeLogRecordCRC(hdr, nil, data))
 	return append(hdr, data...)
+}
+
+// computeLogRecordCRC computes the XFS v5 xlog_cksum (Castagnoli CRC32C over
+// sizeof(struct xlog_rec_header) = 328 bytes with h_crc at offset 32..36 zeroed,
+// followed by raw on-disk payload before cycle_data restoration).
+func computeLogRecordCRC(hdr, _ []byte, rawPayload []byte) uint32 {
+	const xlogRecHdrSize = 328
+	var zero [4]byte
+	hEnd := xlogRecHdrSize
+	if len(hdr) < hEnd {
+		hEnd = len(hdr)
+	}
+	c := crc32.Update(0, castagnoliTable, hdr[:32])
+	c = crc32.Update(c, castagnoliTable, zero[:])
+	c = crc32.Update(c, castagnoliTable, hdr[36:hEnd])
+	c = crc32.Update(c, castagnoliTable, rawPayload)
+	return c
 }
 
 // String formats a compact summary of a recovered journal snapshot.

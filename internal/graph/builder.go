@@ -66,6 +66,7 @@ func BuildWithTier(packDir string, maxTier uint8) (*Skeleton, error) {
 		return nil, err
 	}
 	fits32Bit := m.MaxIno > 0 && m.MaxIno <= (1<<32)
+	fullDisk := isFullDiskCoverage(m)
 
 	s := &Skeleton{
 		RootIno:   m.RootIno,
@@ -91,6 +92,10 @@ func BuildWithTier(packDir string, maxTier uint8) (*Skeleton, error) {
 		// Defer >32-bit 0xffff deleted directory edges to Pass 2 so we can match their low 32 bits
 		// against real 64-bit directory nodes discovered from hdr.owner / ".." / active / journal edges.
 		if isDeleted && !fits32Bit && dirIno <= 0xffffffff {
+			// Always register parentIno as a known 64-bit directory node even if all its children were deleted
+			if parentIno != 0 && (!isBadCRC || maxTier >= pack.Tier2Inferred) {
+				s.ensureNode(parentIno)
+			}
 			if isBadCRC && maxTier < pack.Tier2Inferred {
 				return nil
 			}
@@ -146,7 +151,20 @@ func BuildWithTier(packDir string, maxTier uint8) (*Skeleton, error) {
 		}
 
 		for _, pe := range pendingLow32 {
-			cands := byLow32[pe.Low32Ino]
+			rawCands := byLow32[pe.Low32Ino]
+			if len(rawCands) == 0 {
+				continue
+			}
+			// Only consider candidate dirs without a conflicting confirmed parent (never steal a dir from another AG)
+			var cands []uint64
+			for _, c := range rawCands {
+				if idx, ok := s.Index[c]; ok {
+					pIno := s.Nodes[idx].ParentIno
+					if pIno == 0 || pIno == pe.ParentIno {
+						cands = append(cands, c)
+					}
+				}
+			}
 			if len(cands) == 0 {
 				continue
 			}
@@ -154,15 +172,15 @@ func BuildWithTier(packDir string, maxTier uint8) (*Skeleton, error) {
 			var resolvedIno uint64
 			var effTier uint8
 
-			if len(cands) == 1 {
-				// Unique low-32 match across all known directories -> Tier 1 deterministic (SPEC §4)
+			if len(rawCands) == 1 && len(cands) == 1 && fullDisk {
+				// Global unique low-32 match across a full-disk scan -> Tier 1 deterministic (SPEC §4)
 				resolvedIno = cands[0]
 				effTier = pack.Tier1Certain
 				if isBadCRC {
 					effTier = pack.Tier2Inferred
 				}
 			} else if maxTier >= pack.Tier2Inferred && hasAG && pe.ParentIno != 0 {
-				// Multi-candidate conflict: disambiguate by same-AG locality (Tier 2)
+				// Partial scan or multi-candidate conflict: require unique same-AG match (Tier 2)
 				parentAG := pe.ParentIno >> agShift
 				var agMatches []uint64
 				for _, c := range cands {
@@ -184,6 +202,15 @@ func BuildWithTier(packDir string, maxTier uint8) (*Skeleton, error) {
 	}
 
 	return s, nil
+}
+
+// isFullDiskCoverage reports whether the manifest covers the entire device in full-scan mode.
+// Only full-disk packs qualify for deterministic Tier 1 "globally unique low-32" promotion.
+func isFullDiskCoverage(m pack.Manifest) bool {
+	if m.ScanMode != "full" || m.DeviceSize == 0 || len(m.Ranges) != 1 {
+		return false
+	}
+	return m.Ranges[0].Start == 0 && m.Ranges[0].End >= m.DeviceSize
 }
 
 func (s *Skeleton) addDirEdge(parentIno, dirIno uint64, flags, tier uint8, name []byte, preOff uint64, preLen uint16, usePre bool) {

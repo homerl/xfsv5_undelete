@@ -453,19 +453,22 @@ func salvageTargetDir(
 	for _, e := range entries {
 		tier := pack.Tier1Certain
 		var flags uint8
-		targetIno := e.Ino
+		edgeIno := e.Ino
+		probeIno := e.Ino
 		if e.IsDeleted {
 			flags |= pack.EdgeFlagDeleted
 			if maxIno > (1 << 32) {
 				tier = pack.Tier2Inferred
-				// Speculatively probe same-AG inode for >32-bit filesystems
-				targetIno = dirAGHigh | uint64(uint32(e.Ino))
+				// Keep edge inode as low32 (matching full/-fast scan contract for Stage 2/3 matching),
+				// and only use dirAGHigh|low32 to speculatively probe the on-disk inode in the same AG.
+				edgeIno = uint64(uint32(e.Ino))
+				probeIno = dirAGHigh | edgeIno
 			}
 		}
 		if e.FType == xfsv5.FTypeDir {
 			if err := w.WriteDirEdge(pack.DirEdgeRec{
 				ParentIno: curIno,
-				DirIno:    targetIno,
+				DirIno:    edgeIno,
 				Flags:     flags,
 				Tier:      tier,
 				Name:      e.Name,
@@ -474,7 +477,7 @@ func salvageTargetDir(
 			}
 		} else {
 			if err := w.WriteFileEdge(pack.FileEdgeRec{
-				FileIno: targetIno,
+				FileIno: edgeIno,
 				DirIno:  curIno,
 				FType:   e.FType,
 				Flags:   flags,
@@ -484,7 +487,7 @@ func salvageTargetDir(
 				return err
 			}
 		}
-		fetchAndWriteInode(targetIno)
+		fetchAndWriteInode(probeIno)
 	}
 	return nil
 }

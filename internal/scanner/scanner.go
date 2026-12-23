@@ -25,6 +25,7 @@ type Options struct {
 	RangeStart      uint64             // Inclusive byte offset (0 = start of device)
 	RangeEnd        uint64             // Exclusive byte offset (0 = end of device)
 	NumBuckets      int                // Hash buckets (default 256)
+	BlockSize       uint32             // Override filesystem block size (default 4096 or from superblock)
 	DirBlockSize    uint32             // Override dir block size (default 4096 or from superblock)
 	InodeSize       uint16             // Override inode size (default 512 or from superblock)
 	AllowTier2      bool               // Enable Tier 2 heuristic salvage (bad-CRC dir blocks, >32-bit 0xffff entries)
@@ -109,6 +110,9 @@ func Run(opts Options) (pack.Manifest, error) {
 		return zeroManifest, fmt.Errorf("primary superblock invalid and no --uuid provided; run with --uuid or uuids subcommand first")
 	}
 
+	if opts.BlockSize > 0 {
+		blockSize = opts.BlockSize
+	}
 	if opts.DirBlockSize > 0 {
 		dirBlockSize = opts.DirBlockSize
 	}
@@ -515,10 +519,20 @@ func (c *scanContext) scanRange(r pack.ByteRange) error {
 				baseTier = pack.Tier2Inferred
 			}
 
-			// Emit unnamed ".." parent edge to link orphaned subtrees
+			// Emit unnamed ".." parent edge to link orphaned subtrees; if DotDotIno==0 (e.g. non-zero leaf block
+			// of a multi-block XDD3 directory containing only files), still register db.Owner as a known 64-bit dir node.
 			if db.Owner != 0 && db.DotDotIno != 0 && db.DotDotIno != db.Owner {
 				if err := c.writer.WriteDirEdge(pack.DirEdgeRec{
 					ParentIno: db.DotDotIno,
+					DirIno:    db.Owner,
+					Flags:     baseFlags | pack.EdgeFlagDotDot,
+					Tier:      baseTier,
+				}); err != nil {
+					return err
+				}
+			} else if db.Owner != 0 {
+				if err := c.writer.WriteDirEdge(pack.DirEdgeRec{
+					ParentIno: 0,
 					DirIno:    db.Owner,
 					Flags:     baseFlags | pack.EdgeFlagDotDot,
 					Tier:      baseTier,
@@ -687,7 +701,7 @@ func DiscoverUUIDs(devicePath string, maxBytes uint64) (map[string]uint64, error
 
 	counts := make(map[string]uint64)
 	const chunkSize uint64 = 4 * 1024 * 1024
-	const overlap uint64 = 8192
+	const overlap uint64 = 65536
 	buf := make([]byte, chunkSize+overlap)
 
 	for off := uint64(0); off < limit; off += chunkSize {
@@ -718,22 +732,19 @@ func DiscoverUUIDs(devicePath string, maxBytes uint64) (map[string]uint64, error
 					continue
 				}
 			}
-			// Check Dir3 blocks (4096B and 8192B naming block sizes)
-			if rel+4096 <= uint64(n) {
+			// Check Dir3 blocks across all valid XFS naming block sizes (4096..65536, 1024, 2048)
+			if rel+1024 <= uint64(n) {
 				magic := binary.BigEndian.Uint32(buf[rel : rel+4])
 				if magic == xfsv5.Dir3BlockMagic || magic == xfsv5.Dir3DataMagic {
 					blkno := binary.BigEndian.Uint64(buf[rel+8 : rel+16])
 					if blkno == (off+rel)/512 {
-						matchedDir := false
-						if xfsv5.VerifyCRC32C(buf[rel:rel+4096], xfsv5.Dir3CRCOffset) {
-							matchedDir = true
-						} else if rel+8192 <= uint64(n) && xfsv5.VerifyCRC32C(buf[rel:rel+8192], xfsv5.Dir3CRCOffset) {
-							matchedDir = true
-						}
-						if matchedDir {
-							var u xfsv5.UUID
-							copy(u[:], buf[rel+24:rel+40])
-							counts[u.String()]++
+						for _, dsz := range []uint64{4096, 8192, 16384, 32768, 65536, 1024, 2048} {
+							if rel+dsz <= uint64(n) && xfsv5.VerifyCRC32C(buf[rel:rel+dsz], xfsv5.Dir3CRCOffset) {
+								var u xfsv5.UUID
+								copy(u[:], buf[rel+24:rel+40])
+								counts[u.String()]++
+								break
+							}
 						}
 					}
 				}

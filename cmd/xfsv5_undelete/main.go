@@ -156,6 +156,7 @@ func cmdScan(args []string) error {
 	fast := fs.Bool("fast", false, "fast targeted rm -rf mode: walk AG AGI/inobt + active dirs + Journal only")
 	journalOnly := fs.Bool("journal-only", false, "sub-second online recovery: scan only internal Journal (+ optional -dir)")
 	targetDir := fs.String("dir", "", "optional parent directory path to salvage with -journal-only (e.g. /tree/bigdir)")
+	blkSzStr := fs.String("block-size", "0", "override filesystem block size for reformatted disks (512..65536; 0=auto)")
 	dirBlkStr := fs.String("dir-bsize", "0", "override directory block size for reformatted disks (e.g. 4096, 8192; 0=auto)")
 	inoSzFlag := fs.Int("inode-size", 0, "override inode size for reformatted disks (512, 1024, 2048; 0=auto)")
 	showProgress := fs.Bool("progress", true, "display live progress bar with R/W speed and ETA")
@@ -170,6 +171,13 @@ func cmdScan(args []string) error {
 		return err
 	}
 
+	blkSz, err := parseByteSize(*blkSzStr)
+	if err != nil {
+		return fmt.Errorf("invalid -block-size %q: %w", *blkSzStr, err)
+	}
+	if blkSz != 0 && (blkSz < 512 || blkSz > 65536 || (blkSz&(blkSz-1)) != 0) {
+		return fmt.Errorf("invalid -block-size %d (must be 0 or power of 2 in 512..65536)", blkSz)
+	}
 	dirBlkSz, err := parseByteSize(*dirBlkStr)
 	if err != nil {
 		return fmt.Errorf("invalid -dir-bsize %q: %w", *dirBlkStr, err)
@@ -211,6 +219,7 @@ func cmdScan(args []string) error {
 		DevicePath:      resolved.DevicePath,
 		OutputDir:       *outDir,
 		Workers:         *workers,
+		BlockSize:       uint32(blkSz),
 		DirBlockSize:    uint32(dirBlkSz),
 		InodeSize:       uint16(*inoSzFlag),
 		NumBuckets:      *buckets,
